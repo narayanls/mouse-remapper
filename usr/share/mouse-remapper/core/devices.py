@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 import evdev
 from evdev import ecodes as e
 
+from .keys import is_button
+
 VIRTUAL_PREFIX = "Mouse Remapper"
 UINPUT_PATH = "/dev/uinput"
 
@@ -73,6 +75,39 @@ def list_groups(only_mice: bool = True) -> list[DeviceGroup]:
 
 def list_mice() -> list[DeviceGroup]:
     return list_groups(only_mice=True)
+
+
+def keyboard_nodes() -> list[tuple[str, bool]]:
+    """Nós /dev/input que enviam teclas, para a gravação de combinações.
+
+    Retorna [(caminho, grab)]. ``grab`` é True para teclados de verdade (têm
+    letras e não movem o ponteiro): esses são capturados com exclusividade
+    durante a gravação, para que o compositor não intercepte atalhos como
+    Super + H. Os demais (teclas de mídia, interface de teclado de mouses
+    gamer etc.) só são lidos, sem grab — assim o mouse continua livre para
+    clicar em “cancelar”.
+    """
+    nodes = []
+    for path in event_nodes():
+        try:
+            dev = evdev.InputDevice(path)
+        except OSError:
+            continue
+        try:
+            if dev.name.startswith(VIRTUAL_PREFIX):
+                continue  # teclado virtual do próprio app (modo de teste)
+            caps = dev.capabilities()
+            codes = set(caps.get(e.EV_KEY, []))
+            if not any(c > 0 and not is_button(c) for c in codes):
+                continue  # só botões: mouse, touchpad, joystick…
+            pointer = e.EV_REL in caps or e.EV_ABS in caps
+            letters = {e.KEY_A, e.KEY_Z, e.KEY_SPACE} <= codes
+            nodes.append((path, letters and not pointer))
+        except OSError:
+            continue
+        finally:
+            dev.close()
+    return nodes
 
 
 def _input_group_configured() -> bool:

@@ -7,7 +7,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from core import APP_NAME, config, devices, keys, service
 from core.i18n import _, ngettext
-from core.detect import ButtonDetector
+from core.detect import ButtonDetector, KeyRecorder
 from core.engine import Remapper
 from . import labels
 from .updates import UpdateController
@@ -50,6 +50,12 @@ class MainWindow(Adw.ApplicationWindow):
         self.recording = False
         self._rec_combo: list[int] = []
         self._rec_held: set[int] = set()
+        self._recorder: KeyRecorder | None = None  # leitura direta do teclado (evdev)
+        self._rec_token = 0  # invalida eventos pendentes de uma gravação anterior
+        self._shortcuts_inhibited = False
+
+        # Seletor manual de teclas: uma caixa de seleção por tecla da combinação
+        self._pick_rows: list[tuple[Gtk.Box, Gtk.DropDown, Gtk.Button]] = []
 
         # Detecção / teste
         self.detector: ButtonDetector | None = None
@@ -264,18 +270,28 @@ class MainWindow(Adw.ApplicationWindow):
             _("E.g. Ctrl + C  →  Alt + Tab  →  Ctrl + V, sent in order on click"))
         card.append(self.sequence_check)
 
-        expander = Gtk.Expander(label=_("Pick a key from the list"))
-        exp_box = Gtk.Box(spacing=6, margin_top=6)
+        expander = Gtk.Expander(label=_("Pick keys from the list"))
+        exp_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_top=6)
         self.key_codes = keys.selectable_key_codes()
-        key_model = Gtk.StringList.new([f"{labels.key_label(c)}" for c in self.key_codes])
-        self.key_dropdown = Gtk.DropDown(model=key_model, hexpand=True, enable_search=True)
-        self.key_dropdown.set_expression(
-            Gtk.PropertyExpression.new(Gtk.StringObject, None, "string"))
-        add_key_btn = Gtk.Button(icon_name="list-add-symbolic",
+        # Um único modelo, compartilhado por todas as caixas de seleção.
+        self.key_model = Gtk.StringList.new([labels.key_label(c) for c in self.key_codes])
+        self.pick_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        exp_box.append(self.pick_box)
+
+        pick_actions = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER)
+        add_key_btn = Gtk.Button(child=Adw.ButtonContent(icon_name="list-add-symbolic",
+                                                         label=_("Add key")),
                                  tooltip_text=_("Add to combination"))
-        add_key_btn.connect("clicked", self._on_add_key_from_list)
-        exp_box.append(self.key_dropdown)
-        exp_box.append(add_key_btn)
+        add_key_btn.add_css_class("flat")
+        add_key_btn.connect("clicked", lambda *_args: self._add_pick_row())
+        apply_keys_btn = Gtk.Button(label=_("Use these keys"),
+                                    tooltip_text=_("Uses the keys chosen above as the combination"))
+        apply_keys_btn.add_css_class("pill")
+        apply_keys_btn.connect("clicked", self._on_apply_picked_keys)
+        pick_actions.append(add_key_btn)
+        pick_actions.append(apply_keys_btn)
+        exp_box.append(pick_actions)
+        self._add_pick_row()
         expander.set_child(exp_box)
         expander.set_tooltip_text(_("Useful for keys the system intercepts, such as Super"))
         card.append(expander)
@@ -484,6 +500,7 @@ class MainWindow(Adw.ApplicationWindow):
         else:
             self.recording = True
             self._rec_combo, self._rec_held = [], set()
+            self._start_key_capture()
             self.record_btn.set_label(_("Press the keys… (cancel)"))
             self.record_btn.add_css_class("recording")
             self.record_btn.add_css_class("destructive-action")
@@ -498,19 +515,87 @@ class MainWindow(Adw.ApplicationWindow):
                 self.editor_steps = [combo]
             self._draft_changed()
         self.recording = False
+        self._stop_key_capture()
         self._rec_combo, self._rec_held = [], set()
         self.record_btn.set_label(_("Record keys"))
         self.record_btn.remove_css_class("recording")
         self.record_btn.remove_css_class("destructive-action")
         self._update_editor()
 
+    def _start_key_capture(self):
+        """Começa a ler o teclado físico; sem acesso, usa os eventos do GTK.
+
+        Pelo GTK, atalhos do compositor (Super + H, Super + L…) nunca chegam
+        à janela, e a gravação ficava só com o Super.
+        """
+        self._stop_key_capture()
+        self._rec_token += 1
+        token = self._rec_token
+        recorder = KeyRecorder(
+            devices.keyboard_nodes(),
+            on_key=lambda code, pressed: GLib.idle_add(self._on_rec_key, token, code, pressed),
+            on_error=lambda msg: GLib.idle_add(self._on_rec_error, token, msg))
+        if recorder.start():
+            self._recorder = recorder
+        else:
+            # Sem acesso a /dev/input: pede ao compositor para não interceptar
+            # atalhos enquanto a janela grava (no GNOME aparece uma confirmação).
+            self._set_shortcuts_inhibited(True)
+
+    def _stop_key_capture(self):
+        self._rec_token += 1
+        recorder, self._recorder = self._recorder, None
+        if recorder is not None:
+            recorder.stop()
+        self._set_shortcuts_inhibited(False)
+
+    def _set_shortcuts_inhibited(self, inhibit: bool):
+        if inhibit == self._shortcuts_inhibited:
+            return
+        surface = self.get_surface()
+        if surface is None or not hasattr(surface, "inhibit_system_shortcuts"):
+            return
+        try:
+            if inhibit:
+                surface.inhibit_system_shortcuts(None)
+            else:
+                surface.restore_system_shortcuts()
+            self._shortcuts_inhibited = inhibit
+        except Exception:  # noqa: BLE001 — recurso opcional do compositor
+            pass
+
+    def _on_rec_key(self, token, code, pressed):
+        if token == self._rec_token and self.recording:
+            if pressed:
+                self._rec_press(code)
+            else:
+                self._rec_release(code)
+        return False
+
+    def _on_rec_error(self, token, message):
+        if token == self._rec_token and self.recording:
+            self._stop_recording(commit=False)
+            self.toast(message, 5)
+        return False
+
+    def _rec_press(self, code: int):
+        if code <= 0:
+            return
+        if code not in self._rec_combo:
+            self._rec_combo.append(code)
+        self._rec_held.add(code)
+        self._update_editor()
+
+    def _rec_release(self, code: int):
+        self._rec_held.discard(code)
+        if not self._rec_held and self._rec_combo:
+            self._stop_recording(commit=True)
+
     def _on_key_pressed(self, _ctrl, _keyval, keycode, _state):
         code = keycode - 8  # keycode XKB -> código evdev
         if self.recording:
-            if code > 0 and code not in self._rec_combo:
-                self._rec_combo.append(code)
-            self._rec_held.add(code)
-            self._update_editor()
+            if self._recorder is None:  # sem leitura direta: usa o que o GTK entrega
+                self._rec_press(code)
             return True
         if self.test_engine is not None:
             if not self._recv_held:
@@ -527,9 +612,8 @@ class MainWindow(Adw.ApplicationWindow):
         code = keycode - 8
         self._recv_held.discard(code)
         if self.recording:
-            self._rec_held.discard(code)
-            if not self._rec_held and self._rec_combo:
-                self._stop_recording(commit=True)
+            if self._recorder is None:
+                self._rec_release(code)
             return True
         return False
 
@@ -537,23 +621,91 @@ class MainWindow(Adw.ApplicationWindow):
         if self.recording:
             self._stop_recording(commit=False)
         self.editor_steps = []
+        self._reset_pick_rows()
         self._update_editor()
         self._draft_changed()
+
+    def _reset_editor(self):
+        """Deixa o editor vazio, pronto para montar outra macro."""
+        if self.recording:
+            self._stop_recording(commit=False)
+        if self.detector:
+            self._finish_detection(cancel=True)
+        self.editor_steps, self.editor_button = [], None
+        self.button_dropdown.set_selected(0)
+        self._reset_pick_rows()
+        self._update_editor()
 
     def _draft_changed(self):
         """Reinicia o teste em andamento para incluir a macro editada."""
         if self.test_engine is not None:
             GLib.idle_add(lambda: (self.test_engine is not None and self._restart_test(), False)[1])
 
-    def _on_add_key_from_list(self, _btn):
-        idx = self.key_dropdown.get_selected()
-        if not 0 <= idx < len(self.key_codes):
+    # -- seleção manual (uma caixa por tecla)
+    def _picked_codes(self) -> list[int]:
+        codes = []
+        for _row, dropdown, _rm in self._pick_rows:
+            idx = dropdown.get_selected()
+            if 0 <= idx < len(self.key_codes) and self.key_codes[idx] not in codes:
+                codes.append(self.key_codes[idx])
+        return codes
+
+    def _add_pick_row(self, code: int | None = None):
+        """Cria mais uma caixa de seleção de tecla."""
+        if code is None:
+            used = set(self._picked_codes())
+            # A primeira caixa começa no Ctrl; as seguintes, na primeira tecla
+            # comum ainda não escolhida (combinações costumam ser mods + tecla).
+            candidates = [c for c in self.key_codes if c not in used]
+            if self._pick_rows:
+                candidates = [c for c in candidates if c not in keys.MODIFIERS] or candidates
+            code = candidates[0] if candidates else self.key_codes[0]
+
+        row = Gtk.Box(spacing=6)
+        dropdown = Gtk.DropDown(model=self.key_model, hexpand=True, enable_search=True)
+        dropdown.set_expression(Gtk.PropertyExpression.new(Gtk.StringObject, None, "string"))
+        dropdown.set_selected(self.key_codes.index(code))
+        remove = Gtk.Button(icon_name="list-remove-symbolic", valign=Gtk.Align.CENTER,
+                            tooltip_text=_("Remove"))
+        remove.add_css_class("flat")
+        remove.add_css_class("circular")
+        remove.connect("clicked", self._on_remove_pick_row, row)
+        row.append(dropdown)
+        row.append(remove)
+        self.pick_box.append(row)
+        self._pick_rows.append((row, dropdown, remove))
+        self._update_pick_rows()
+
+    def _reset_pick_rows(self):
+        """Volta o seletor manual para uma única caixa, no valor inicial."""
+        for row, _dropdown, _rm in self._pick_rows:
+            self.pick_box.remove(row)
+        self._pick_rows = []
+        self._add_pick_row()
+
+    def _on_remove_pick_row(self, _btn, row):
+        if len(self._pick_rows) <= 1:
             return
-        code = self.key_codes[idx]
-        if not self.editor_steps:
-            self.editor_steps = [[code]]
-        elif code not in self.editor_steps[-1]:
-            self.editor_steps[-1] = keys.sort_combo(self.editor_steps[-1] + [code])
+        self._pick_rows = [r for r in self._pick_rows if r[0] is not row]
+        self.pick_box.remove(row)
+        self._update_pick_rows()
+
+    def _update_pick_rows(self):
+        single = len(self._pick_rows) <= 1
+        for _row, _dropdown, remove in self._pick_rows:
+            remove.set_sensitive(not single)
+
+    def _on_apply_picked_keys(self, _btn):
+        codes = self._picked_codes()
+        if not codes:
+            return
+        if self.recording:
+            self._stop_recording(commit=False)
+        combo = keys.sort_combo(codes)
+        if self.sequence_check.get_active():
+            self.editor_steps.append(combo)
+        else:
+            self.editor_steps = [combo]
         self._update_editor()
         self._draft_changed()
 
@@ -615,10 +767,9 @@ class MainWindow(Adw.ApplicationWindow):
         maps.sort(key=lambda m: m["button"])
         if self.editor_button == ecodes.BTN_LEFT:
             self.toast(_("Warning: the left button will stop clicking while the macro is active."), 6)
-        self.editor_steps, self.editor_button = [], None
+        self._reset_editor()
         self._set_dirty()
         self._rebuild_list()
-        self._update_editor()
         if self.test_engine is not None:
             self._restart_test()
 
@@ -833,6 +984,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.close()
 
     def _cleanup(self):
+        if self.recording:
+            self._stop_recording(commit=False)
         if self.detector:
             self._finish_detection(cancel=True)
         if self.test_engine is not None:

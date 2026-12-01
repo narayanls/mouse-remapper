@@ -534,8 +534,8 @@ msgid "E.g. Ctrl + C  →  Alt + Tab  →  Ctrl + V, sent in order on click"
 msgstr "Ex.: Ctrl + C  →  Alt + Tab  →  Ctrl + V, enviados em ordem ao clicar"
 
 #: usr/share/mouse-remapper/ui/window.py:267
-msgid "Pick a key from the list"
-msgstr "Escolher tecla da lista"
+msgid "Pick keys from the list"
+msgstr "Escolher teclas da lista"
 
 #: usr/share/mouse-remapper/ui/window.py:275
 msgid "Add to combination"
@@ -743,3 +743,18 @@ msgstr "Há mapeamentos que ainda não foram salvos."
 #: usr/share/mouse-remapper/ui/window.py:814
 msgid "Discard"
 msgstr "Descartar"
+
+msgid "Add key"
+msgstr "Adicionar tecla"
+
+msgid "Use these keys"
+msgstr "Usar estas teclas"
+
+msgid "Uses the keys chosen above as the combination"
+msgstr "Usa as teclas escolhidas acima como combinação"
+
+msgid "Keyboard disconnected during recording."
+msgstr "O teclado foi desconectado durante a gravação."
+
+msgid "Recording timed out: no key was pressed."
+msgstr "Tempo esgotado: nenhuma tecla foi pressionada."

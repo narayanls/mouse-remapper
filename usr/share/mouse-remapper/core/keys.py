@@ -123,11 +123,16 @@ def steps_text(steps, label=key_label) -> str:
     return "  →  ".join(combo_text(s, label) for s in steps)
 
 
+def is_button(code: int) -> bool:
+    """O código pertence às faixas BTN_* (mouse, joystick, touchpad…)?"""
+    return 0x100 <= code < 0x160 or 0x2C0 <= code < 0x2E8
+
+
 def output_key_codes() -> list[int]:
     """Todas as teclas KEY_* que o teclado virtual pode emitir."""
     codes = []
     for code in range(1, 0x2FF):
-        if 0x100 <= code < 0x160 or 0x2C0 <= code < 0x2E8:
+        if is_button(code):
             continue  # faixas BTN_*
         name = raw_name(code)
         if name and name.startswith("KEY_"):
