@@ -1,5 +1,7 @@
 # Mouse Remapper
 
+[![Downloads](https://img.shields.io/github/downloads/narayanls/mouse-remapper/total?label=downloads&color=brightgreen)](https://github.com/narayanls/por-ai/releases)
+
 Map keyboard shortcuts and key sequences to your mouse buttons on Linux.
 
 Mouse Remapper is a small GTK 4 / libadwaita app that turns any mouse button into a keyboard macro, such as `Ctrl + C` on a side button or `Ctrl + C → Alt + Tab → Ctrl + V` on another. It works at the kernel input level (evdev/uinput), so it behaves the same on **Wayland and X11** and in any desktop environment.
