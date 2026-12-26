@@ -281,6 +281,20 @@ msgstr ""
 msgid "Automatic installation requires pacman and pkexec."
 msgstr ""
 
+#: usr/share/mouse-remapper/core/updater.py:240
+msgid ""
+"The system has no password dialog (polkit agent) and no terminal could be "
+"opened. Install it manually with:"
+msgstr ""
+
+#: usr/share/mouse-remapper/core/updater.py:243
+msgid "The installation was not completed in the terminal."
+msgstr ""
+
+#: usr/share/mouse-remapper/core/updater.py:359
+msgid "Press Enter to close…"
+msgstr ""
+
 #: usr/share/mouse-remapper/core/updater.py:228
 msgid "Authorization was not granted."
 msgstr ""
@@ -374,6 +388,10 @@ msgstr ""
 
 #: usr/share/mouse-remapper/ui/updates.py:178
 msgid "Installing… Enter your password if the system asks for it."
+msgstr ""
+
+#: usr/share/mouse-remapper/ui/updates.py:188
+msgid "Installing… Enter your password in the terminal window that opened."
 msgstr ""
 
 #: usr/share/mouse-remapper/ui/updates.py:214

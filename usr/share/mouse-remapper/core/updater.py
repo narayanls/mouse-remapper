@@ -10,22 +10,26 @@ Fluxo:
   3. download() baixa o pacote para ~/.cache/mouse-remapper/updates e confere o
      tamanho e o SHA-256 informados pelo GitHub.
   4. install() instala com "pkexec pacman -U", que pede a senha numa janela
-     do sistema (polkit).
+     do sistema (polkit). Sem agente de autenticação na sessão (comum em Niri,
+     Hyprland, Sway…), abre um terminal e instala com "sudo pacman -U".
 """
 
 import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
+import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import VERSION
+from . import APP_NAME, VERSION
 from .i18n import _
 
 REPO = "narayanls/mouse-remapper"
@@ -35,6 +39,7 @@ RELEASES_PAGE = f"https://github.com/{REPO}/releases/latest"
 INSTALL_DIR = Path("/usr/share/mouse-remapper")
 TIMEOUT = 20
 CHUNK = 64 * 1024
+TERMINAL_START_TIMEOUT = 30  # segundos para o terminal começar a rodar o script
 
 PACKAGE_RE = re.compile(
     r"^mouse-remapper-(?P<pkgver>[^-]+)-(?P<pkgrel>[^-]+)-any\.pkg\.tar\.(?:zst|xz)$")
@@ -157,7 +162,7 @@ def install_support() -> str:
         return "source"
     if not shutil.which("pacman"):
         return "pacman"
-    if not shutil.which("pkexec"):
+    if not shutil.which("pkexec") and not _terminal_commands():
         return "pkexec"
     return "ok"
 
@@ -211,23 +216,190 @@ def download(release: Release, progress=None, cancel: threading.Event | None = N
     return target
 
 
-def install(package: Path) -> None:
-    """Instala o pacote com pacman, pedindo a senha de administrador via polkit."""
-    pkexec, pacman = shutil.which("pkexec"), shutil.which("pacman")
-    if not pkexec or not pacman:
+def install(package: Path, on_terminal=None) -> None:
+    """Instala o pacote com pacman, pedindo a senha de administrador.
+
+    Tenta primeiro a janela de senha do sistema (pkexec) e, se ela não existir
+    nesta sessão, um terminal com sudo. on_terminal() é chamado na thread atual
+    logo antes de abrir o terminal, para a interface avisar o usuário.
+    """
+    pacman = shutil.which("pacman")
+    if not pacman:
         raise UpdateError(_("Automatic installation requires pacman and pkexec."))
+    command = [pacman, "-U", "--noconfirm", str(package)]
+    keep_package = False
     try:
-        try:
-            result = subprocess.run([pkexec, pacman, "-U", "--noconfirm", str(package)],
-                                    capture_output=True, text=True)
-        except OSError as exc:
-            raise UpdateError(str(exc)) from exc
-        if result.returncode in (126, 127):
-            # 126: janela de senha cancelada; 127: não autorizado / sem agente polkit
-            detail = result.stderr.strip()
-            raise UpdateError(_("Authorization was not granted.") + (f"\n{detail}" if detail else ""))
-        if result.returncode != 0:
-            output = (result.stderr.strip() or result.stdout.strip()).splitlines()
-            raise UpdateError(_("pacman could not install the update:") + "\n" + "\n".join(output[-6:]))
+        if _install_with_pkexec(command):
+            return
+        if on_terminal:
+            on_terminal()
+        code = _run_in_terminal(command)
+        if code is None:
+            keep_package = True  # o comando mostrado abaixo precisa do arquivo
+            raise UpdateError(
+                _("The system has no password dialog (polkit agent) and no terminal could be "
+                  "opened. Install it manually with:") + "\n" + shlex.join(["sudo", *command]))
+        if code != 0:
+            raise UpdateError(_("The installation was not completed in the terminal."))
     finally:
-        package.unlink(missing_ok=True)
+        if not keep_package:
+            package.unlink(missing_ok=True)
+
+
+def _install_with_pkexec(command: list[str]) -> bool:
+    """True se instalou; False se não há como pedir a senha por uma janela."""
+    pkexec = shutil.which("pkexec")
+    if not pkexec:
+        return False
+    try:
+        # Sem agente gráfico, o pkexec tentaria pedir a senha em /dev/tty: falha
+        # se o app foi aberto pelo menu e, se foi aberto por um terminal, fica
+        # esperando a senha onde o usuário não está olhando.
+        result = subprocess.run([pkexec, "--disable-internal-agent", *command],
+                                capture_output=True, text=True)
+    except OSError:
+        return False
+    if result.returncode == 0:
+        return True
+
+    detail = result.stderr.strip()
+    # 126: janela de senha cancelada. 127: senha recusada OU pkexec sem condições
+    # de perguntar (sem agente polkit, sem D-Bus…); só este último vai ao terminal.
+    if result.returncode == 126 or (result.returncode == 127 and "Not authorized" in detail):
+        raise UpdateError(_("Authorization was not granted."))
+    if result.returncode == 127:
+        return False
+    output = (detail or result.stdout.strip()).splitlines()
+    raise UpdateError(_("pacman could not install the update:") + "\n" + "\n".join(output[-6:]))
+
+
+# ------------------------------------------------- instalação pelo terminal
+# Terminais conhecidos, em ordem de preferência, e as opções que vêm antes do
+# comando a executar.
+TERMINALS = {
+    # O Zashterminal digita o comando no shell do usuário (bash, fish…). O "exec"
+    # troca esse shell pelo script, e a aba fecha quando ele termina.
+    "zashterminal": ["--new-window", "--no-close-after-execute", "-e", "exec"],
+    "xdg-terminal-exec": [],
+    "konsole": ["-e"],
+    "gnome-terminal": ["--"],
+    "ptyxis": ["--"],
+    "kgx": ["--"],
+    "xfce4-terminal": ["-x"],
+    "mate-terminal": ["-x"],
+    "alacritty": ["-e"],
+    "kitty": [],
+    "foot": [],
+    "ghostty": ["-e"],
+    "wezterm": ["start", "--"],
+    "tilix": ["-e"],
+    "terminator": ["-x"],
+    "xterm": ["-e"],
+}
+
+# O resultado vem por arquivos, e não pelo código de saída do terminal: muitos
+# terminais usam uma instância única, e o comando que os abre retorna na hora.
+_TERMINAL_SCRIPT = r"""#!/usr/bin/env bash
+folder=__FOLDER__
+# Se a pasta sumiu, o app já desistiu deste terminal: não instala nada.
+echo "$$" > "$folder/pid" || exit 1
+reported=
+report() {
+    [ -n "$reported" ] && return
+    reported=1
+    echo "$1" > "$folder/exit.tmp" && mv "$folder/exit.tmp" "$folder/exit"
+}
+trap 'report 130' EXIT
+trap 'exit 130' HUP INT TERM
+printf '%s\n\n' __TITLE__
+__COMMAND__
+code=$?
+report "$code"
+if [ "$code" -ne 0 ]; then
+    echo
+    while read -r -t 0.1 -n 1024 _; do :; done  # descarta o que já foi digitado
+    read -r -p __PROMPT__ _
+fi
+"""
+
+
+def _terminal_commands() -> list[list[str]]:
+    """Terminais instalados, começando pelo da variável $TERMINAL."""
+    try:
+        preferred = shlex.split(os.environ.get("TERMINAL", ""))
+    except ValueError:
+        preferred = []
+    commands = []
+    if preferred and shutil.which(preferred[0]):
+        commands.append(preferred + TERMINALS.get(os.path.basename(preferred[0]), ["-e"]))
+    for name, options in TERMINALS.items():
+        if shutil.which(name) and [name, *options] not in commands:
+            commands.append([name, *options])
+    return commands
+
+
+def _run_in_terminal(command: list[str]) -> int | None:
+    """Roda o comando como administrador num terminal e espera ele terminar.
+
+    Devolve o código de saída, ou None se nenhum terminal pôde ser aberto.
+    """
+    elevate = "sudo" if shutil.which("sudo") else "pkexec"  # no terminal, o pkexec tem /dev/tty
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    base = runtime_dir if runtime_dir and os.path.isdir(runtime_dir) else None
+    for terminal in _terminal_commands():
+        # Pasta só do usuário (0700) e nova a cada tentativa: apagá-la impede que
+        # um terminal lento comece a instalar depois que o app já desistiu dele.
+        with tempfile.TemporaryDirectory(prefix="mouse-remapper-", dir=base,
+                                         ignore_cleanup_errors=True) as folder:
+            script = Path(folder) / "install.sh"
+            script.write_text(
+                _TERMINAL_SCRIPT
+                .replace("__FOLDER__", shlex.quote(folder))
+                .replace("__TITLE__", shlex.quote(_("Updating {app}").format(app=APP_NAME)))
+                .replace("__PROMPT__", shlex.quote(_("Press Enter to close…") + " "))
+                .replace("__COMMAND__", shlex.join([elevate, *command])),
+                encoding="utf-8")
+            try:
+                process = subprocess.Popen([*terminal, "bash", str(script)],
+                                           stdin=subprocess.DEVNULL, start_new_session=True)
+            except OSError:
+                continue
+            code = _wait_script(process, Path(folder))
+            if code is not None:
+                return code
+    return None
+
+
+def _wait_script(process: subprocess.Popen, folder: Path) -> int | None:
+    """Código de saída do script, ou None se o terminal não chegou a executá-lo."""
+    deadline = time.monotonic() + TERMINAL_START_TIMEOUT
+    while True:
+        opened = process.poll()
+        pid = _read_int(folder / "pid")
+        alive = pid is not None and _is_alive(pid)
+        code = _read_int(folder / "exit")  # lido por último: vale mais que os outros
+        if code is not None:
+            return code
+        if pid is None:
+            if opened not in (None, 0) or time.monotonic() > deadline:
+                return None
+        elif not alive:
+            return 130  # o terminal foi fechado à força, sem registrar o resultado
+        time.sleep(0.3)
+
+
+def _read_int(path: Path) -> int | None:
+    try:
+        return int(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _is_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True

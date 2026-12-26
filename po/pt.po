@@ -282,6 +282,22 @@ msgstr ""
 msgid "Automatic installation requires pacman and pkexec."
 msgstr "A instalação automática requer pacman e pkexec."
 
+#: usr/share/mouse-remapper/core/updater.py:240
+msgid ""
+"The system has no password dialog (polkit agent) and no terminal could be "
+"opened. Install it manually with:"
+msgstr ""
+"O sistema não tem uma janela de senha (agente polkit) e nenhum terminal pôde "
+"ser aberto. Instale manualmente com:"
+
+#: usr/share/mouse-remapper/core/updater.py:243
+msgid "The installation was not completed in the terminal."
+msgstr "A instalação não foi concluída no terminal."
+
+#: usr/share/mouse-remapper/core/updater.py:359
+msgid "Press Enter to close…"
+msgstr "Pressione Enter para fechar…"
+
 #: usr/share/mouse-remapper/core/updater.py:228
 msgid "Authorization was not granted."
 msgstr "A autorização não foi concedida."
@@ -382,6 +398,10 @@ msgstr "Erro inesperado: {error}"
 #: usr/share/mouse-remapper/ui/updates.py:178
 msgid "Installing… Enter your password if the system asks for it."
 msgstr "Instalando… Digite sua senha se o sistema pedir."
+
+#: usr/share/mouse-remapper/ui/updates.py:188
+msgid "Installing… Enter your password in the terminal window that opened."
+msgstr "Instalando… Digite sua senha na janela do terminal que abriu."
 
 #: usr/share/mouse-remapper/ui/updates.py:214
 msgid "Update cancelled"
